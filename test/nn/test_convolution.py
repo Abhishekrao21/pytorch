@@ -3494,6 +3494,22 @@ class TestConvolutionNNDevice(NNTestCase):
             exact_device=False,
         )
 
+    # output_padding makes the output larger than the input, so this is not just a matmul over the channels.
+    @skipMeta
+    def test_conv_transpose3d_size_1_kernel_output_padding(self, device):
+        x = torch.randn(2, 4, 5, 6, 7, device=device, requires_grad=True)
+        weight = torch.randn(4, 3, 1, 1, 1, device=device, requires_grad=True)
+        output = F.conv_transpose3d(x, weight, output_padding=1, dilation=2)
+        expected = F.pad(
+            torch.einsum("ncdhw,co->nodhw", x, weight.flatten(1)), [0, 1] * 3
+        )
+        self.assertEqual(output, expected)
+
+        grad_output = torch.randn_like(output)
+        grads = torch.autograd.grad(output, (x, weight), grad_output)
+        expected_grads = torch.autograd.grad(expected, (x, weight), grad_output)
+        self.assertEqual(grads, expected_grads, atol=1e-4, rtol=1e-5)
+
     @onlyAccelerator
     @skipMPS
     def test_ConvTranspose3d_size_1_kernel(self, device):

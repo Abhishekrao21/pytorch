@@ -412,9 +412,16 @@ static void conv3d_metal_forward(const Tensor& input_t,
 // A 1x1x1 stride-1 no-pad conv is a per-voxel GEMM over channels; both the
 // direct kernel and im2col (which trivially matches the patch-embed gate here)
 // lose to a plain matmul, so peel it off first.
-static bool conv3d_is_pointwise(const Tensor& weight, IntArrayRef stride, IntArrayRef padding, int64_t groups) {
+// output_padding of a transposed conv makes the two spatial sizes differ.
+static bool conv3d_is_pointwise(const Tensor& input,
+                                const Tensor& output,
+                                const Tensor& weight,
+                                IntArrayRef stride,
+                                IntArrayRef padding,
+                                int64_t groups) {
   return groups == 1 && weight.size(2) == 1 && weight.size(3) == 1 && weight.size(4) == 1 && stride[0] == 1 &&
-      stride[1] == 1 && stride[2] == 1 && padding[0] == 0 && padding[1] == 0 && padding[2] == 0;
+      stride[1] == 1 && stride[2] == 1 && padding[0] == 0 && padding[1] == 0 && padding[2] == 0 &&
+      input.sizes().slice(2) == output.sizes().slice(2);
 }
 
 static void conv3d_pointwise_matmul(const Tensor& input,
@@ -903,7 +910,7 @@ static Tensor _mps_convolution_impl(const Tensor& input_t,
   convolution_shape_check(c, input, weight, output, padding, stride, dilation, groups);
 
   if (is3DConv) {
-    if (conv3d_is_pointwise(weight_t, stride, padding, groups)) {
+    if (conv3d_is_pointwise(input_t, output_t, weight_t, stride, padding, groups)) {
       conv3d_pointwise_matmul(input_t, weight_t, bias_opt, output_t);
     } else if (conv3d_prefer_im2col(input_t, weight_t, stride, padding, dilation, groups, output_t)) {
       conv3d_im2col_matmul(input_t, weight_t, bias_opt, stride, padding, output_t);
