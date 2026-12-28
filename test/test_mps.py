@@ -24,7 +24,7 @@ from torch.export import Dim, export
 from torch.testing._internal import opinfo
 from torch.testing._internal.common_utils import \
     (decorateIf, get_cycles_per_ms, parametrize, preserves_unittest_skip_marks, run_tests, TestCase, MACOS_VERSION, IS_CI,
-     NoTest, skipIfSlowGradcheckEnv, suppress_warnings, serialTest, instantiate_parametrized_tests, xfailIf)
+     NoTest, skipIfSlowGradcheckEnv, suppress_warnings, serialTest, instantiate_parametrized_tests, subtest, xfailIf)
 from torch.testing._internal.common_mps import mps_ops_modifier, mps_ops_grad_modifier
 from torch.testing import make_tensor
 from torch.testing._internal.common_dtype import get_all_dtypes, integral_types
@@ -11643,13 +11643,16 @@ class TestConv3dChannelsLast3dMPS(NNTestCase):
             self.assertEqual(m_mps_cont.bias.grad, m_mps_cl.bias.grad, **bias_tol)
         if dtype == torch.float32:
             self.assertEqual(x_cpu.grad, x_mps_cl.grad.cpu(), atol=1e-4, rtol=1e-4)
-            self.assertEqual(m_cpu.weight.grad, m_mps_cl.weight.grad.cpu(), atol=1e-4, rtol=1e-4)
+            # A sum over all voxels, whose rounding error in the float32 CPU result scales with the largest values
+            weight_atol = max(1e-4, 1e-5 * m_cpu.weight.grad.abs().max().item())
+            self.assertEqual(m_cpu.weight.grad, m_mps_cl.weight.grad.cpu(), atol=weight_atol, rtol=1e-4)
             if with_bias:
                 self.assertEqual(m_cpu.bias.grad, m_mps_cl.bias.grad.cpu(), atol=1e-4, rtol=1e-4)
 
     # `factorized` (1,3,3) trips the DHWIO gate off; exercises the fallback.
+    # `pointwise` (1,1,1) computes the weight gradient with matmuls.
     @parametrize("with_bias", [True, False])
-    @parametrize("shape_kind", ["small", "production", "factorized"])
+    @parametrize("shape_kind", ["small", "production", "factorized", "pointwise"])
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     def test_conv3d_channels_last_3d_fwd_bwd(self, dtype, shape_kind, with_bias):
         if shape_kind == "small":
@@ -11657,9 +11660,24 @@ class TestConv3dChannelsLast3dMPS(NNTestCase):
         elif shape_kind == "production":
             # Reduced from issue's [4,32,64,64,64] for test runtime.
             cfg = dict(input_shape=(2, 32, 16, 16, 16), Cin=32, Cout=64, k=3, pad=1)
+        elif shape_kind == "pointwise":
+            cfg = dict(input_shape=(2, 16, 8, 16, 16), Cin=16, Cout=4, k=1, pad=0)
         else:
             cfg = dict(input_shape=(2, 16, 8, 16, 16), Cin=16, Cout=32, k=(1, 3, 3), pad=(0, 1, 1))
         self._run_conv3d_cl3d(**cfg, with_bias=with_bias, dtype=dtype)
+
+    # Over 2^15 voxels per sample (split into chunks on Apple7/8), and more channels than voxels (samples merged).
+    @parametrize("input_shape", [(2, 16, 33, 32, 33), (64, 16, 1, 1, 2)])
+    @parametrize("autocast", [True, False])
+    def test_conv3d_pointwise_weight_grad(self, input_shape, autocast):
+        x, weight = torch.randn(input_shape), torch.randn(32, 16, 1, 1, 1)
+        grad_out = torch.randn(input_shape[0], 32, *input_shape[2:])
+        args = ([0], [1] * 3, [0] * 3, [1] * 3, False, [0] * 3, 1, [False, True, False])
+        # Summing this many products in float32 on the CPU is less accurate than the MPS result
+        expected = torch.ops.aten.convolution_backward(grad_out.double(), x.double(), weight.double(), *args)[1].float()
+        with torch.autocast("mps", enabled=autocast):
+            actual = torch.ops.aten.convolution_backward(grad_out.to("mps"), x.to("mps"), weight.to("mps"), *args)[1]
+        self.assertEqual(actual, expected, atol=1e-3, rtol=1e-4)
 
     # groups=2, Cin/groups=4: hits the DHWIO fast path.
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -11672,8 +11690,7 @@ class TestConv3dChannelsLast3dMPS(NNTestCase):
         self._run_conv3d_cl3d(input_shape=(2, 4, 8, 8, 8), Cin=4, Cout=4,
                               k=3, pad=1, groups=4, with_bias=True, dtype=torch.float32)
 
-    # ConvTranspose3d routes through _mps_convolution_impl; fp32 only since
-    # the op rejects bf16/fp16 for 3D.
+    # ConvTranspose3d routes through _mps_convolution_impl.
     def test_conv_transpose3d_channels_last_3d(self):
         m_cpu = nn.ConvTranspose3d(8, 4, 3, stride=1, padding=1, device="cpu")
         x_cpu = torch.randn(2, 8, 8, 8, 8, device="cpu", requires_grad=True)
@@ -13763,6 +13780,54 @@ class TestConvolutionMPS(TestCaseMPS):
         )
         tol = {torch.float32: 1e-4, torch.float16: 5e-3, torch.bfloat16: 5e-2}[dtype]
         self.assertEqual(actual.float().cpu(), expected, atol=tol, rtol=tol)
+
+    def _test_conv3d_against_double(self, conv, input_shape, weight_shape, input_dtype, **kwargs):
+        def run(device, dtype, memory_format):
+            x, weight, bias = (t.to(device, dtype, memory_format=memory_format if t.dim() == 5 else torch.preserve_format)
+                               .requires_grad_() for t in tensors)
+            y = conv(x, weight, bias, **kwargs)
+            torch.manual_seed(0)
+            grad = torch.randn(y.shape).to(input_dtype).to(device, dtype)
+            return y, *torch.autograd.grad(y, (x, weight, bias), grad.contiguous(memory_format=memory_format))
+
+        output_channels = weight_shape[1] * kwargs.get("groups", 1) if conv is F.conv_transpose3d else weight_shape[0]
+        tensors = [torch.randn(shape).to(input_dtype) for shape in (input_shape, weight_shape, (output_channels,))]
+        expected = run("cpu", torch.float64, torch.contiguous_format)
+        tol = {torch.float32: 1e-5, torch.float16: 5e-3, torch.bfloat16: 5e-2}[input_dtype]
+        for memory_format in (torch.contiguous_format, torch.channels_last_3d):
+            for actual, reference in zip(run("mps", input_dtype, memory_format), expected):
+                atol = tol * reference.abs().max().item()
+                self.assertEqual(actual.cpu().double(), reference, atol=atol, rtol=0)
+
+    @parametrize("case", [
+        subtest(((2, 3, 9, 10, 21), (12, 3, 3, 3, 3), dict(padding=1)), name="few_channels"),
+        subtest(((2, 40, 5, 12, 27), (33, 40, 3, 1, 2), dict(padding=(1, 0, 1))), name="partial_tiles"),
+        subtest(((2, 20, 9, 10, 21), (24, 20, 3, 3, 3), dict(stride=2, padding=1)), name="stride"),
+        subtest(((2, 18, 9, 10, 21), (17, 18, 3, 2, 3), dict(dilation=2, padding=2)), name="dilation"),
+        subtest(((2, 36, 6, 7, 19), (30, 18, 2, 3, 3), dict(groups=2, stride=(1, 2, 3), padding=1)), name="groups"),
+        subtest(((2, 10, 6, 7, 19), (20, 1, 2, 3, 9), dict(groups=10, stride=(1, 1, 2), padding=(0, 1, 4))), name="depthwise"),
+    ])
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    def test_conv3d_fwd_bwd(self, dtype, case):
+        input_shape, weight_shape, kwargs = case
+        self._test_conv3d_against_double(F.conv3d, input_shape, weight_shape, dtype, **kwargs)
+
+    @parametrize("case", [
+        subtest(((2, 20, 5, 6, 11), (20, 24, 2, 2, 2), dict(stride=2)), name="upsample"),
+        subtest(((2, 20, 4, 5, 11), (20, 9, 3, 4, 5), dict(stride=(1, 2, 3), padding=1, output_padding=(0, 1, 2))),
+                name="output_padding"),
+        subtest(((2, 17, 4, 5, 11), (17, 18, 2, 1, 2), dict(stride=3)), name="stride_over_kernel"),
+        subtest(((2, 36, 4, 5, 11), (36, 9, 2, 3, 3), dict(groups=2, stride=2, dilation=(1, 2, 2))), name="groups_dilation"),
+        subtest(((2, 10, 4, 5, 11), (10, 1, 3, 3, 4), dict(groups=10, stride=2, padding=1)), name="depthwise"),
+    ])
+    @parametrize("dtype", [
+        torch.float32,
+        subtest(torch.float16, decorators=[xfailIf(MACOS_VERSION < 26.2)]),
+        subtest(torch.bfloat16, decorators=[xfailIf(MACOS_VERSION < 26.2)]),
+    ])
+    def test_conv_transpose3d_fwd_bwd(self, dtype, case):
+        input_shape, weight_shape, kwargs = case
+        self._test_conv3d_against_double(F.conv_transpose3d, input_shape, weight_shape, dtype, **kwargs)
 
     def test_grid_sample(self):
         def test(N, C, H, W, mode, padding_mode, align_corners, input_requires_grad):
@@ -16571,10 +16636,12 @@ class TestMetalLibrary(TestCaseMPS):
             torch.randn(oc, ic, kd, kh, 2 * kw, device="mps")[..., ::2],
         ):
             destination = torch.empty(kd, kh, kw, ic, oc, dtype=source.dtype, device="mps")
-            params = [oc, ic, kh, kw, *source.stride()]
-            lib.conv_weight_to_dhwio_float(source, destination, params,
-                                           threads=(oc, ic, kd * kh), group_size=(oc, 1, 1), arg_casts="int32")
-            self.assertEqual(destination, source.permute(2, 3, 4, 1, 0))
+            # stride 0 keeps the kernel-width taps in order, else they are grouped by output phase, each in reverse
+            for transposed_stride, taps in ((0, [0, 1, 2, 3]), (2, [2, 0, 3, 1]), (3, [3, 0, 1, 2]), (5, [0, 1, 2, 3])):
+                params = [oc, ic, kh, kw, *source.stride(), transposed_stride]
+                lib.conv_weight_to_dhwio_float(source, destination, params,
+                                               threads=(oc, ic, kd * kh), group_size=(oc, 1, 1), arg_casts="int32")
+                self.assertEqual(destination, source.permute(2, 3, 4, 1, 0)[:, :, taps])
 
 
 # TODO: Actually instantiate that test for the "mps" device to better reflect what it is doing.

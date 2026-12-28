@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace at::native::mps {
 
@@ -74,6 +75,43 @@ Conv3dSimdTile select_conv3d_simd_tile(int64_t output_height, int64_t output_wid
     return {.block_rows = 32, .block_columns = 64, .simdgroups_rows = 1, .simdgroups_columns = 2};
   }
   return {.block_rows = 64, .block_columns = 64, .simdgroups_rows = 2, .simdgroups_columns = 2};
+}
+
+// conv3d_rows needs matmul2d, and indexes rows and threads with int32.
+bool conv3d_rows_supported(const Conv3DParams& params) {
+  using namespace at::mps;
+  const auto& conv2d = params.conv2d;
+  const int64_t rows = int64_t(conv2d.N) *
+      std::max(int64_t(params.D) * conv2d.H, int64_t(params.outD) * conv2d.outH * conv2d.sW);
+  const int64_t channels = std::max(conv2d.C_in, conv2d.C_out);
+  const int64_t row_elements =
+      std::max(int64_t(conv2d.C_in) * params.row_width, int64_t(conv2d.C_out) * conv2d.outW);
+  if (!has_mpp() || !std::in_range<int32_t>(rows) || !std::in_range<int32_t>(channels * 32) ||
+      !std::in_range<int32_t>(row_elements)) {
+    return false;
+  }
+  // matmul2d on M1/M2 and on macOS 26.2 misreads operands whose row stride exceeds this many elements.
+  constexpr int64_t kMppMaxStride = std::numeric_limits<uint16_t>::max();
+  const int64_t operand_stride = std::max<int64_t>(int64_t(conv2d.C_in) * conv2d.sW, conv2d.C_out);
+  return operand_stride <= kMppMaxStride ||
+      (is_apple_family_or_newer(AppleGPUFamily::APPLE_9_PLUS) && is_macos_at_least(MacOSVersion::MACOS_26_3));
+}
+
+// Measured on M5: conv3d_rows beats the conv3d_mpp tiles for a few input
+// channels, where merging the kW taps matters most, and for narrow outputs.
+bool conv3d_prefer_rows(const Conv3DParams& params) {
+  const auto input_channels = params.conv2d.C_in_per_group;
+  return params.conv2d.kW > 1 &&
+      (input_channels <= 8 || (params.conv2d.C_out_per_group <= 16 && input_channels > 16));
+}
+
+bool conv3d_prefer_direct(int64_t channels_per_group, int64_t groups) {
+  return groups > 1 && channels_per_group <= 4;
+}
+
+// 32, unless 16-wide tiles cover `size` with less padding.
+int64_t select_conv3d_rows_tile(int64_t size) {
+  return c10::metal::ceil_div(size, int64_t(16)) % 2 == 0 ? 32 : 16;
 }
 
 // Materializing im2col only wins for patch embeddings and occupancy-starved

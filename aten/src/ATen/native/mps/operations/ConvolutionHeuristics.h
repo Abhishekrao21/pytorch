@@ -37,6 +37,10 @@ Conv3dSimdTile select_conv3d_simd_tile(
     int64_t output_height,
     int64_t output_width,
     bool use_long_index);
+bool conv3d_rows_supported(const Conv3DParams& params);
+bool conv3d_prefer_rows(const Conv3DParams& params);
+bool conv3d_prefer_direct(int64_t channels_per_group, int64_t groups);
+int64_t select_conv3d_rows_tile(int64_t size);
 bool conv3d_prefer_im2col(
     const Tensor& input,
     const Tensor& weight,

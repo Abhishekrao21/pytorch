@@ -74,6 +74,55 @@ kernel void nchw_to_nhwc(
   }
 }
 
+// NCDHW -> NDHWC copy that zero-pads each row, for conv3d_rows. A thread
+// transposes a 4x4 (C, W) block in registers.
+template <typename T>
+kernel void ncdhw_to_padded_ndhwc(
+    device const T* src [[buffer(0)]],
+    device T* dst [[buffer(1)]],
+    constant int4& dims [[buffer(2)]],
+    constant int& left_pad [[buffer(3)]],
+    uint3 pos [[thread_position_in_grid]]) {
+  const int C = dims.x, rows = dims.y, W = dims.z, row_width = dims.w;
+  const int n = pos.z / rows, row = pos.z % rows;
+  const int c0 = int(pos.x) * 4, x0 = int(pos.y) * 4, w0 = x0 - left_pad;
+  vec<T, 4> block[4];
+  for (int c = 0; c < 4; ++c) {
+    block[c] = 0;
+    if (c0 + c >= C) {
+      continue;
+    }
+    device const T* s = src + (((int64_t)n * C + c0 + c) * rows + row) * W;
+    if (w0 >= 0 && w0 + 4 <= W) {
+      block[c] = *(device const packed_vec<T, 4>*)(s + w0);
+    } else {
+      for (int w = max(-w0, 0); w < min(4, W - w0); ++w) {
+        block[c][w] = s[w0 + w];
+      }
+    }
+  }
+  device T* d = dst + ((int64_t)pos.z * row_width + x0) * C + c0;
+  for (int w = 0; w < 4 && x0 + w < row_width; ++w, d += C) {
+    const vec<T, 4> v(block[0][w], block[1][w], block[2][w], block[3][w]);
+    if (c0 + 4 <= C) {
+      *(device packed_vec<T, 4>*)d = v;
+    } else {
+      for (int c = 0; c0 + c < C; ++c) {
+        d[c] = v[c];
+      }
+    }
+  }
+}
+
+#define INSTANTIATE_NCDHW_TO_PADDED_NDHWC(DT)                      \
+  template [[host_name("ncdhw_to_padded_ndhwc_" #DT)]] kernel void \
+  ncdhw_to_padded_ndhwc<DT>(                                       \
+      device const DT*, device DT*, constant int4&, constant int&, uint3);
+
+INSTANTIATE_NCDHW_TO_PADDED_NDHWC(float)
+INSTANTIATE_NCDHW_TO_PADDED_NDHWC(half)
+INSTANTIATE_NCDHW_TO_PADDED_NDHWC(bfloat)
+
 // Implicit-GEMM conv3d on simdgroup_matrix per (batch, out-depth) plane; k
 // walks DHWIO order, geometry is runtime state, fp32 accumulation. IDX = long
 // widens the flat spatial index when a plane exceeds int32.
@@ -268,6 +317,22 @@ INSTANTIATE_NCHW_TO_NHWC_ALL(float)
 INSTANTIATE_NCHW_TO_NHWC_ALL(half)
 INSTANTIATE_NCHW_TO_NHWC_ALL(bfloat)
 
+// Output x of a transposed conv only uses the taps kw = phase + i * stride with
+// phase = (x + padW) % stride. In reverse order they read consecutive inputs,
+// so conv3d_rows stores the taps of each phase together, reversed.
+inline int phase_taps(int phase, int kernel_width, int stride) {
+  return phase < kernel_width ? (kernel_width - phase + stride - 1) / stride
+                              : 0;
+}
+
+inline int phase_start(int phase, int kernel_width, int stride) {
+  int start = 0;
+  for (int i = 0; i < phase; ++i) {
+    start += phase_taps(i, kernel_width, stride);
+  }
+  return start;
+}
+
 // DHWIO copy of an OIDHW weight view; ATen's generic permute copy runs well
 // below memory bandwidth for this permutation. Each thread streams one kW row.
 template <typename T>
@@ -294,9 +359,15 @@ kernel void conv_weight_to_dhwio(
       output_channel;
   for (uint kernel_width_index = 0; kernel_width_index < params.kernel_width;
        ++kernel_width_index) {
+    int slot = kernel_width_index;
+    if (params.transposed_stride > 0) {
+      const int stride = params.transposed_stride;
+      const int phase = kernel_width_index % stride;
+      slot = phase_start(phase + 1, params.kernel_width, stride) - 1 -
+          kernel_width_index / stride;
+    }
     destination_row
-        [kernel_width_index * params.input_channels_per_group *
-         params.output_channels] =
+        [slot * params.input_channels_per_group * params.output_channels] =
             source_row[kernel_width_index * params.width_stride];
   }
 }
@@ -357,6 +428,174 @@ INSTANTIATE_CONV1D_DEPTHWISE(bfloat, ncl, false)
 INSTANTIATE_CONV1D_DEPTHWISE(float, nlc, true)
 INSTANTIATE_CONV1D_DEPTHWISE(half, nlc, true)
 INSTANTIATE_CONV1D_DEPTHWISE(bfloat, nlc, true)
+
+// Input index read by kernel tap `tap` of output `out`, -1 if there is none.
+inline int conv3d_input_index(
+    int out,
+    int tap,
+    int stride,
+    int padding,
+    int dilation,
+    int size,
+    bool transposed) {
+  int i = out * stride + tap * dilation - padding;
+  if (transposed) {
+    i = out + padding - tap * dilation;
+    if (i < 0 || i % stride != 0) {
+      return -1;
+    }
+    i /= stride;
+  }
+  return i >= 0 && i < size ? i : -1;
+}
+
+// Grouped conv3d (or its transpose) with a few channels per group, which would
+// leave the matmul tiles of the other kernels mostly empty. Reads NCDHW.
+template <typename T>
+kernel void conv3d_direct(
+    device const T* input [[buffer(0)]],
+    device const T* weight [[buffer(1)]],
+    device T* output [[buffer(2)]],
+    constant Conv3DParams& gP [[buffer(3)]],
+    device const T* bias [[buffer(4)]],
+    uint3 pos [[thread_position_in_grid]]) {
+  constexpr int R = kConv3dDirectOutputsPerThread;
+  constant Conv2DParams& p = gP.conv2d;
+  const int cg = p.C_in_per_group;
+  const int x = int(pos.x) * R;
+  const int o = int(pos.y) % p.C_out, n = int(pos.y) / p.C_out;
+  const int oh = int(pos.z) % p.outH, od = int(pos.z) / p.outH;
+  float acc[R];
+  for (int j = 0; j < R; ++j) {
+    acc[j] = p.has_bias ? float(bias[o]) : 0.0f;
+  }
+  device const T* w = weight + (int64_t)o * cg * gP.kD * p.kH * p.kW;
+  for (int c = o / p.C_out_per_group * cg, c_end = c + cg; c < c_end; ++c) {
+    device const T* in = input + ((int64_t)n * p.C_in + c) * gP.D * p.H * p.W;
+    for (int kd = 0; kd < gP.kD; ++kd) {
+      const int d = conv3d_input_index(
+          od, kd, gP.sD, gP.padD, gP.dD, gP.D, gP.transposed);
+      for (int kh = 0; kh < p.kH; ++kh, w += p.kW) {
+        const int h =
+            conv3d_input_index(oh, kh, p.sH, p.padH, p.dH, p.H, gP.transposed);
+        if (d < 0 || h < 0) {
+          continue;
+        }
+        device const T* row = in + ((int64_t)d * p.H + h) * p.W;
+        for (int kw = 0; kw < p.kW; ++kw) {
+          const float v = float(w[kw]);
+          const int offset = kw * p.dW - p.padW;
+          const int first = x + (gP.transposed ? -offset : offset);
+          if (p.sW == 1 && first >= 0 && first + R <= p.W) {
+            for (int j = 0; j < R; ++j) {
+              acc[j] += v * float(row[first + j]);
+            }
+          } else {
+            for (int j = 0; j < R; ++j) {
+              const int i = conv3d_input_index(
+                  x + j, kw, p.sW, p.padW, p.dW, p.W, gP.transposed);
+              if (i >= 0) {
+                acc[j] += v * float(row[i]);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  for (int j = 0; j < R && x + j < p.outW; ++j) {
+    int64_t idx;
+    if (gP.out_ncdhw) {
+      idx =
+          ((((int64_t)n * p.C_out + o) * gP.outD + od) * p.outH + oh) * p.outW +
+          x + j;
+    } else {
+      idx = ((((int64_t)n * gP.outD + od) * p.outH + oh) * p.outW + x + j) *
+              p.C_out +
+          o;
+    }
+    output[idx] = T(acc[j]);
+  }
+}
+
+// Weight gradient of conv3d_direct. A simdgroup reduces rows_per_chunk rows of
+// grad_output, one row per lane at a time; the caller sums the chunks.
+template <typename T>
+kernel void conv3d_direct_weight_grad(
+    device const T* grad_output [[buffer(0)]],
+    device const T* input [[buffer(1)]],
+    device float* grad_weight [[buffer(2)]],
+    constant Conv3DParams& gP [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int R = kConv3dDirectOutputsPerThread;
+  constant Conv2DParams& p = gP.conv2d;
+  const int cg = p.C_in_per_group;
+  const int width_tiles = (p.kW + R - 1) / R;
+  const int c = int(tgid.x) % cg, o = int(tgid.x) / cg;
+  const int in_channel = o / p.C_out_per_group * cg + c;
+  const int kw0 = int(tgid.y) % width_tiles * R;
+  const int kdh = int(tgid.y) / width_tiles;
+  const int row0 = int(tgid.z) * gP.rows_per_chunk;
+  const int row_end = min(row0 + gP.rows_per_chunk, p.N * gP.outD * p.outH);
+  const int taps = min(R, p.kW - kw0);
+  float acc[R] = {0};
+  for (int r = row0 + int(lane); r < row_end; r += 32) {
+    const int oh = r % p.outH, od = r / p.outH % gP.outD;
+    const int n = r / p.outH / gP.outD;
+    const int d =
+        conv3d_input_index(od, kdh / p.kH, gP.sD, gP.padD, gP.dD, gP.D, false);
+    const int h =
+        conv3d_input_index(oh, kdh % p.kH, p.sH, p.padH, p.dH, p.H, false);
+    if (d < 0 || h < 0) {
+      continue;
+    }
+    device const T* g_row = grad_output +
+        ((((int64_t)n * p.C_out + o) * gP.outD + od) * p.outH + oh) * p.outW;
+    device const T* in_row = input +
+        ((((int64_t)n * p.C_in + in_channel) * gP.D + d) * p.H + h) * p.W;
+    for (int j = 0; j < taps; ++j) {
+      const int offset = (kw0 + j) * p.dW - p.padW;
+      const int begin = offset < 0 ? (p.sW - 1 - offset) / p.sW : 0;
+      const int end = min(p.outW, (p.W - 1 - offset + p.sW) / p.sW);
+      float sum = 0;
+      for (int w = begin; w < end; ++w) {
+        sum += float(g_row[w]) * float(in_row[w * p.sW + offset]);
+      }
+      acc[j] += sum;
+    }
+  }
+  const int64_t kernel_idx = ((int64_t)tgid.z * p.C_out + o) * cg + c;
+  device float* out =
+      grad_weight + (kernel_idx * gP.kD * p.kH + kdh) * p.kW + kw0;
+  for (int j = 0; j < taps; ++j) {
+    const float sum = simd_sum(acc[j]);
+    if (int(lane) == j) {
+      out[j] = sum;
+    }
+  }
+}
+
+#define INSTANTIATE_CONV3D_DIRECT(DT)                                         \
+  template [[host_name("conv3d_direct_" #DT)]] kernel void conv3d_direct<DT>( \
+      device const DT*,                                                       \
+      device const DT*,                                                       \
+      device DT*,                                                             \
+      constant Conv3DParams&,                                                 \
+      device const DT*,                                                       \
+      uint3);                                                                 \
+  template [[host_name("conv3d_direct_weight_grad_" #DT)]] kernel void        \
+  conv3d_direct_weight_grad<DT>(                                              \
+      device const DT*,                                                       \
+      device const DT*,                                                       \
+      device float*,                                                          \
+      constant Conv3DParams&,                                                 \
+      uint3,                                                                  \
+      uint);
+
+INSTANTIATE_CONV3D_DIRECT(float)
+INSTANTIATE_CONV3D_DIRECT(half)
+INSTANTIATE_CONV3D_DIRECT(bfloat)
 
 #if C10_METAL_HAS_MPP
 #include <metal_cooperative_tensor>
@@ -982,6 +1221,240 @@ kernel void conv1d_mpp(
 INSTANTIATE_CONV1D_MPP_ALL(float)
 INSTANTIATE_CONV1D_MPP_ALL(half)
 INSTANTIATE_CONV1D_MPP_ALL(bfloat)
+
+// conv3d or its transpose for any geometry. A threadgroup computes BW outputs
+// of one row for BO channels and sums one matmul per kernel tap. Like in
+// conv1d_mpp, the kW taps merge into the reduction without dilation and groups;
+// a transposed conv does that separately for each of its sW output phases.
+// BK bounds the reduction, 0 if it is only known at run time, which is slower
+// for short ones.
+template <typename T, int BW, int BO, int BK>
+kernel void conv3d_rows(
+    device T* input [[buffer(0)]],
+    device T* weight [[buffer(1)]],
+    device T* output [[buffer(2)]],
+    constant Conv3DParams& gP [[buffer(3)]],
+    device const T* bias [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  using extents = dextents<int32_t, 2>;
+  using strides = array<int32_t, 2>;
+  using tensor2d = tensor<device T, extents, tensor_inline>;
+  constexpr auto desc = matmul2d_descriptor(
+      BW,
+      BO,
+      BK > 0 ? BK : static_cast<int>(dynamic_extent),
+      false,
+      false,
+      !is_same_v<T, float>,
+      matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<1>> op;
+  // multiply_accumulate into the same tile from back-to-back calls can lose the
+  // first product (seen on M5), so the shader adds up the products itself.
+  auto product = op.template get_destination_cooperative_tensor<
+      tensor2d,
+      tensor2d,
+      float>();
+  auto acc = op.template get_destination_cooperative_tensor<
+      tensor2d,
+      tensor2d,
+      float>();
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    acc[i] = 0.0f;
+  }
+  constant Conv2DParams& p = gP.conv2d;
+  const int cg = p.C_in_per_group, og = p.C_out_per_group;
+  const int group = int(tgid.x) / ((og + BO - 1) / BO);
+  const int o_off = int(tgid.x) % ((og + BO - 1) / BO) * BO;
+  const int phases = gP.transposed ? p.sW : 1;
+  const int phase = int(tgid.z) % phases, row = int(tgid.z) / phases;
+  const int oh = row % p.outH, od = row / p.outH % gP.outD;
+  const int n = row / p.outH / gP.outD;
+  // The tile holds the outputs x = (x_off + i) * phases + phase.
+  const int x_off = int(tgid.y) * BW;
+  const int M = (p.outW - phase + phases - 1) / phases;
+  const bool merged = p.dW == 1 && p.C_in == cg;
+  int taps = p.kW, first_tap = 0, first_input = -p.padW;
+  if (merged && gP.transposed) {
+    const int tap_phase = (phase + p.padW) % p.sW;
+    taps = phase_taps(tap_phase, p.kW, p.sW);
+    first_tap = phase_start(tap_phase, p.kW, p.sW);
+    first_input = (phase + p.padW) / p.sW - (taps - 1);
+  }
+  const int K = merged ? taps * cg : cg;
+  if (x_off >= M) {
+    return;
+  }
+
+  for (int kd = 0; kd < gP.kD; ++kd) {
+    const int d =
+        conv3d_input_index(od, kd, gP.sD, gP.padD, gP.dD, gP.D, gP.transposed);
+    for (int kh = 0; kh < p.kH; ++kh) {
+      const int h =
+          conv3d_input_index(oh, kh, p.sH, p.padH, p.dH, p.H, gP.transposed);
+      if (d < 0 || h < 0 || K == 0) {
+        continue;
+      }
+      device T* in = input + group * cg +
+          ((((int64_t)n * gP.D + d) * p.H + h) * gP.row_width + gP.left_pad) *
+              p.C_in;
+      for (int tap = 0; tap < (merged ? 1 : p.kW); ++tap) {
+        int start = merged ? first_input : tap * p.dW - p.padW;
+        if (!merged && gP.transposed) {
+          if ((phase - start) % p.sW != 0) {
+            continue;
+          }
+          start = (phase - start) / p.sW;
+        }
+        tensor2d xt(
+            in + (int64_t)start * p.C_in,
+            extents(K, M),
+            strides{1, gP.transposed ? p.C_in : p.sW * p.C_in});
+        tensor2d wt(
+            weight + group * og +
+                ((int64_t)(kd * p.kH + kh) * p.kW + first_tap + tap) * cg *
+                    p.C_out,
+            extents(og, K),
+            strides{1, p.C_out});
+        auto x_tile = xt.slice(0, x_off);
+        auto w_tile = wt.slice(o_off, 0);
+        op.run(x_tile, w_tile, product);
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+          acc[i] += product[i];
+        }
+      }
+    }
+  }
+
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    const auto coord = acc.get_multidimensional_index(i);
+    const int m = x_off + int(coord[1]);
+    if (o_off + int(coord[0]) >= og || m >= M) {
+      continue;
+    }
+    const int o = group * og + o_off + int(coord[0]);
+    const int x = m * phases + phase;
+    int64_t idx;
+    if (gP.out_ncdhw) {
+      idx =
+          ((((int64_t)n * p.C_out + o) * gP.outD + od) * p.outH + oh) * p.outW +
+          x;
+    } else {
+      idx =
+          ((((int64_t)n * gP.outD + od) * p.outH + oh) * p.outW + x) * p.C_out +
+          o;
+    }
+    output[idx] = T(acc[i] + (p.has_bias ? float(bias[o]) : 0.0f));
+  }
+}
+
+// Weight gradient of conv3d_rows: grad_output^T @ input shifted by each kernel
+// tap, with the kW taps merged as above. A threadgroup reduces rows_per_chunk
+// rows of grad_output; the caller sums the chunks.
+template <typename T, int BO, int BI, int BK>
+kernel void conv3d_rows_weight_grad(
+    device T* grad_output [[buffer(0)]],
+    device T* input [[buffer(1)]],
+    device float* grad_weight [[buffer(2)]],
+    constant Conv3DParams& gP [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  using extents = dextents<int32_t, 2>;
+  using strides = array<int32_t, 2>;
+  using tensor2d = tensor<device T, extents, tensor_inline>;
+  constexpr auto desc = matmul2d_descriptor(
+      BO,
+      BI,
+      BK > 0 ? BK : static_cast<int>(dynamic_extent),
+      true,
+      false,
+      !is_same_v<T, float>,
+      matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<1>> op;
+  auto product = op.template get_destination_cooperative_tensor<
+      tensor2d,
+      tensor2d,
+      float>();
+  auto acc = op.template get_destination_cooperative_tensor<
+      tensor2d,
+      tensor2d,
+      float>();
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    acc[i] = 0.0f;
+  }
+  constant Conv2DParams& p = gP.conv2d;
+  const int cg = p.C_in_per_group, og = p.C_out_per_group;
+  const int group = int(tgid.x) / ((og + BO - 1) / BO);
+  const int o_off = int(tgid.x) % ((og + BO - 1) / BO) * BO;
+  const int i_off = int(tgid.y) * BI;
+  const bool merged = p.dW == 1 && p.C_in == cg;
+  const int N = merged ? p.kW * cg : cg;
+  const int width_taps = merged ? 1 : p.kW;
+  const int taps = gP.kD * p.kH * width_taps;
+  const int tap = int(tgid.z) % taps, kw = tap % width_taps;
+  const int kh = tap / width_taps % p.kH, kd = tap / width_taps / p.kH;
+  const int row0 = int(tgid.z) / taps * gP.rows_per_chunk;
+  const int row_end = min(row0 + gP.rows_per_chunk, p.N * gP.outD * p.outH);
+
+  for (int r = row0; r < row_end; ++r) {
+    const int oh = r % p.outH, od = r / p.outH % gP.outD;
+    const int n = r / p.outH / gP.outD;
+    const int d =
+        conv3d_input_index(od, kd, gP.sD, gP.padD, gP.dD, gP.D, false);
+    const int h = conv3d_input_index(oh, kh, p.sH, p.padH, p.dH, p.H, false);
+    if (d < 0 || h < 0) {
+      continue;
+    }
+    device T* in = input + group * cg +
+        ((((int64_t)n * gP.D + d) * p.H + h) * gP.row_width + gP.left_pad) *
+            p.C_in;
+    tensor2d gt(
+        grad_output + group * og + (int64_t)r * p.outW * p.C_out,
+        extents(og, p.outW),
+        strides{1, p.C_out});
+    tensor2d xt(
+        in + (int64_t)(kw * p.dW - p.padW) * p.C_in,
+        extents(N, p.outW),
+        strides{1, p.sW * p.C_in});
+    auto g_tile = gt.slice(o_off, 0);
+    auto x_tile = xt.slice(i_off, 0);
+    op.run(g_tile, x_tile, product);
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+      acc[i] += product[i];
+    }
+  }
+  tensor<device float, extents, tensor_inline> dst(
+      grad_weight + ((int64_t)tgid.z * p.C_out + group * og) * N,
+      extents(N, og));
+  auto dst_tile = dst.slice(i_off, o_off);
+  acc.store(dst_tile);
+}
+
+#define INSTANTIATE_CONV3D_ROWS(DT, B0, B1, BK, BK_NAME)                   \
+  template [[host_name("conv3d_rows_" #DT "_" #B0 "_" #B1 "_k" #BK_NAME)]] \
+  kernel void conv3d_rows<DT, B0, B1, BK>(                                 \
+      device DT*,                                                          \
+      device DT*,                                                          \
+      device DT*,                                                          \
+      constant Conv3DParams&,                                              \
+      device const DT*,                                                    \
+      uint3);                                                              \
+  template [[host_name("conv3d_rows_weight_grad_" #DT "_" #B0 "_" #B1      \
+                       "_k" #BK_NAME)]] kernel void                        \
+  conv3d_rows_weight_grad<DT, B0, B1, BK>(                                 \
+      device DT*, device DT*, device float*, constant Conv3DParams&, uint3);
+
+#define INSTANTIATE_CONV3D_ROWS_TILES(DT, BK, BK_NAME) \
+  INSTANTIATE_CONV3D_ROWS(DT, 16, 16, BK, BK_NAME)     \
+  INSTANTIATE_CONV3D_ROWS(DT, 16, 32, BK, BK_NAME)     \
+  INSTANTIATE_CONV3D_ROWS(DT, 32, 16, BK, BK_NAME)     \
+  INSTANTIATE_CONV3D_ROWS(DT, 32, 32, BK, BK_NAME)
+
+#define INSTANTIATE_CONV3D_ROWS_ALL(DT)     \
+  INSTANTIATE_CONV3D_ROWS_TILES(DT, 16, 16) \
+  INSTANTIATE_CONV3D_ROWS_TILES(DT, 0, dyn)
+
+INSTANTIATE_CONV3D_ROWS_ALL(float)
+INSTANTIATE_CONV3D_ROWS_ALL(half)
+INSTANTIATE_CONV3D_ROWS_ALL(bfloat)
 
 #endif // C10_METAL_HAS_MPP
 

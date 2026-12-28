@@ -5,6 +5,10 @@
 // tap is loaded once per 8 outputs.
 C10_METAL_CONSTEXPR int32_t kConv1dDepthwiseOutputsPerThread = 8;
 
+// Same for conv3d_direct; its weight gradient computes this many kernel-width
+// taps per simdgroup.
+C10_METAL_CONSTEXPR int32_t kConv3dDirectOutputsPerThread = 8;
+
 // MPS Graph runs undilated depthwise convolutions with strides of up to
 // kMPSGraphDepthwiseMaxStride, and a product of filter taps and strides of up
 // to kMPSGraphDepthwiseMaxTaps, with a kernel that keeps a threadgroup's input
@@ -33,6 +37,8 @@ struct ConvWeightPermuteParams {
   uint32_t depth_stride;
   uint32_t height_stride;
   uint32_t width_stride;
+  // Width stride if the taps are reordered for a transposed conv3d_rows, or 0.
+  uint32_t transposed_stride;
 };
 
 struct Conv2DParams {
@@ -67,5 +73,13 @@ struct Conv3DParams {
   int32_t sD;
   int32_t padD;
   int32_t dD;
+  // conv3d_rows: zeros in front of each input row and the padded row length.
+  int32_t left_pad;
+  int32_t row_width;
+  // Weight gradient: grad_output rows reduced by one threadgroup.
+  int32_t rows_per_chunk;
   bool out_ncdhw;
+  // Transposed conv: C_in and D/H/W describe its input, C_out and outD/H/W its
+  // output. The other fields are those of the forward conv.
+  bool transposed;
 };

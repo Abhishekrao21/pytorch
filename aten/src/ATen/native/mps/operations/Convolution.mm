@@ -168,7 +168,7 @@ static Tensor conv3d_to_ndhwc(const Tensor& tensor) {
 
 // DHWIO weight copy; ATen's strided permute copy runs well below memory
 // bandwidth for this permutation, 2-4x slower than the flat kernel.
-static Tensor conv3d_weights_to_dhwio(const Tensor& weight) {
+static Tensor conv3d_weights_to_dhwio(const Tensor& weight, int64_t transposed_stride = 0) {
   using namespace mps;
   const auto output_channels = weight.size(0);
   const auto input_channels_per_group = weight.size(1);
@@ -187,6 +187,7 @@ static Tensor conv3d_weights_to_dhwio(const Tensor& weight) {
       .depth_stride = static_cast<uint32_t>(weight.stride(2)),
       .height_stride = static_cast<uint32_t>(weight.stride(3)),
       .width_stride = static_cast<uint32_t>(weight.stride(4)),
+      .transposed_stride = static_cast<uint32_t>(transposed_stride),
   };
   auto pipeline = lib.getPipelineStateForFunc(fmt::format("conv_weight_to_dhwio_{}", scalarToMetalTypeString(weight)));
   auto stream = getCurrentMPSStream();
@@ -281,6 +282,152 @@ static void conv3d_metal_launch(id<MTLComputePipelineState> pipeline,
   });
 }
 
+// `input` and `output` are those of the transposed conv if `transposed`, the rest always describes the forward conv.
+static Conv3DParams conv3d_params(const Tensor& input,
+                                  const Tensor& output,
+                                  IntArrayRef kernel_size,
+                                  IntArrayRef padding,
+                                  IntArrayRef stride,
+                                  IntArrayRef dilation,
+                                  int64_t groups,
+                                  bool has_bias = false,
+                                  bool transposed = false) {
+  // First and last W position that the kernel windows read.
+  const int64_t reach = (kernel_size[2] - 1) * dilation[2];
+  const int64_t first = transposed ? (padding[2] - reach) / stride[2] : -padding[2];
+  const int64_t last = transposed ? (output.size(4) - 1 + padding[2]) / stride[2]
+                                  : (output.size(4) - 1) * stride[2] - padding[2] + reach;
+  const int64_t left_pad = std::max<int64_t>(-first, 0);
+  return {
+      .conv2d =
+          {
+              .N = static_cast<int32_t>(input.size(0)),
+              .C_in = static_cast<int32_t>(input.size(1)),
+              .C_out = static_cast<int32_t>(output.size(1)),
+              .H = static_cast<int32_t>(input.size(3)),
+              .W = static_cast<int32_t>(input.size(4)),
+              .outH = static_cast<int32_t>(output.size(3)),
+              .outW = static_cast<int32_t>(output.size(4)),
+              .kH = static_cast<int32_t>(kernel_size[1]),
+              .kW = static_cast<int32_t>(kernel_size[2]),
+              .sH = static_cast<int32_t>(stride[1]),
+              .sW = static_cast<int32_t>(stride[2]),
+              .padH = static_cast<int32_t>(padding[1]),
+              .padW = static_cast<int32_t>(padding[2]),
+              .dH = static_cast<int32_t>(dilation[1]),
+              .dW = static_cast<int32_t>(dilation[2]),
+              .C_in_per_group = static_cast<int32_t>(input.size(1) / groups),
+              .C_out_per_group = static_cast<int32_t>(output.size(1) / groups),
+              .has_bias = has_bias,
+          },
+      .D = static_cast<int32_t>(input.size(2)),
+      .outD = static_cast<int32_t>(output.size(2)),
+      .kD = static_cast<int32_t>(kernel_size[0]),
+      .sD = static_cast<int32_t>(stride[0]),
+      .padD = static_cast<int32_t>(padding[0]),
+      .dD = static_cast<int32_t>(dilation[0]),
+      .left_pad = static_cast<int32_t>(left_pad),
+      .row_width = static_cast<int32_t>(left_pad + std::max(input.size(4), last + 1)),
+      .out_ncdhw = output.is_contiguous(),
+      .transposed = transposed,
+  };
+}
+
+// NDHWC copy with `left_pad` zeros before each row and zeros after it up to `row_width`.
+static Tensor conv3d_to_padded_ndhwc(const Tensor& tensor, int64_t left_pad, int64_t row_width) {
+  using namespace mps;
+  if (tensor.is_contiguous(MemoryFormat::ChannelsLast3d)) {
+    return row_width == tensor.size(4)
+        ? tensor
+        : at::constant_pad_nd(tensor.permute({0, 2, 3, 4, 1}), {0, 0, left_pad, row_width - left_pad - tensor.size(4)});
+  }
+  const auto source = tensor.contiguous();
+  const auto channels = tensor.size(1);
+  const auto rows = tensor.size(2) * tensor.size(3);
+  auto output = at::empty({tensor.size(0), tensor.size(2), tensor.size(3), row_width, channels}, tensor.options());
+  const std::array<int32_t, 4> dimensions = {static_cast<int32_t>(channels),
+                                             static_cast<int32_t>(rows),
+                                             static_cast<int32_t>(tensor.size(4)),
+                                             static_cast<int32_t>(row_width)};
+  auto pipeline = lib.getPipelineStateForFunc(fmt::format("ncdhw_to_padded_ndhwc_{}", scalarToMetalTypeString(tensor)));
+  auto stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    @autoreleasepool {
+      auto encoder = stream->commandEncoder();
+      getMPSProfiler().beginProfileKernel(pipeline, "ncdhw_to_padded_ndhwc", {source}, stream);
+      [encoder setComputePipelineState:pipeline];
+      mtl_setArgs(encoder, source, output, dimensions, static_cast<int32_t>(left_pad));
+      const auto channel_threads = c10::metal::ceil_div(channels, int64_t(4));
+      [encoder dispatchThreads:MTLSizeMake(
+                                   channel_threads, c10::metal::ceil_div(row_width, int64_t(4)), tensor.size(0) * rows)
+          threadsPerThreadgroup:MTLSizeMake(std::min<int64_t>(channel_threads, 8), 1, 1)];
+      getMPSProfiler().endProfileKernel(pipeline, stream);
+    }
+  });
+  return output;
+}
+
+// `weight` is [C_out, C_in / groups, ...], also for a transposed conv.
+static void conv3d_direct(const Tensor& input_t,
+                          const Tensor& weight_t,
+                          const std::optional<Tensor>& bias,
+                          const Conv3DParams& params,
+                          const Tensor& output) {
+  using namespace mps;
+  const auto input = input_t.contiguous();
+  const auto weight = weight_t.contiguous();
+  const auto& conv2d = params.conv2d;
+  auto pipeline = lib.getPipelineStateForFunc(fmt::format("conv3d_direct_{}", scalarToMetalTypeString(input)));
+  auto stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    @autoreleasepool {
+      auto encoder = stream->commandEncoder();
+      getMPSProfiler().beginProfileKernel(pipeline, "conv3d_direct", {input, weight}, stream);
+      [encoder setComputePipelineState:pipeline];
+      mtl_setArgs(encoder, input, weight, output, params, bias ? *bias : input);
+      const auto width_threads = c10::metal::ceil_div(conv2d.outW, kConv3dDirectOutputsPerThread);
+      const auto channel_threads = int64_t(conv2d.N) * conv2d.C_out;
+      [encoder dispatchThreads:MTLSizeMake(width_threads, channel_threads, int64_t(params.outD) * conv2d.outH)
+          threadsPerThreadgroup:MTLSizeMake(std::min(width_threads, 8), std::min<int64_t>(channel_threads, 32), 1)];
+      getMPSProfiler().endProfileKernel(pipeline, stream);
+    }
+  });
+}
+
+// `weight` is [C_out, C_in / groups, ...], also for a transposed conv.
+static void conv3d_rows(const Tensor& input,
+                        const Tensor& weight,
+                        const std::optional<Tensor>& bias,
+                        const Conv3DParams& params,
+                        int64_t groups,
+                        const Tensor& output) {
+  using namespace mps;
+  const auto& conv2d = params.conv2d;
+  const bool merged = groups == 1 && conv2d.dW == 1;
+  const int64_t phases = params.transposed ? conv2d.sW : 1;
+  const auto positions = c10::metal::ceil_div(int64_t(conv2d.outW), phases);
+  const auto width_tile = select_conv3d_rows_tile(positions);
+  const auto channel_tile = select_conv3d_rows_tile(conv2d.C_out_per_group);
+  const auto reduction = conv2d.C_in_per_group * (merged ? c10::metal::ceil_div(int64_t(conv2d.kW), phases) : 1);
+  auto pipeline = lib.getPipelineStateForFunc(fmt::format("conv3d_rows_{}_{}_{}_k{}",
+                                                          scalarToMetalTypeString(input),
+                                                          width_tile,
+                                                          channel_tile,
+                                                          reduction <= 16 ? "16" : "dyn"));
+  const auto threadgroups = MTLSizeMake(c10::metal::ceil_div(int64_t(conv2d.C_out_per_group), channel_tile) * groups,
+                                        c10::metal::ceil_div(positions, width_tile),
+                                        int64_t(conv2d.N) * params.outD * conv2d.outH * phases);
+  conv3d_metal_launch(pipeline,
+                      "conv3d_rows",
+                      conv3d_to_padded_ndhwc(input, params.left_pad, params.row_width),
+                      conv3d_weights_to_dhwio(weight, params.transposed && merged ? conv2d.sW : 0),
+                      bias,
+                      output,
+                      params,
+                      threadgroups,
+                      MTLSizeMake(32, 1, 1));
+}
+
 // conv3d forward on the Metal kernels: MPP on macOS 26.2+, simdgroup otherwise;
 // planes past int32 take the long-indexed simdgroup variant on any macOS.
 static void conv3d_metal_forward(const Tensor& input_t,
@@ -323,40 +470,17 @@ static void conv3d_metal_forward(const Tensor& input_t,
               "conv3d: kernel volume times channels per group exceeds int32");
   const bool use_mpp = !use_long_index && has_mpp();
 
-  const auto activation = conv3d_to_ndhwc(input_t); // NDHWC
-  const auto weights = conv3d_weights_to_dhwio(weight_t); // DHWIO
   std::optional<Tensor> bias;
   if (bias_defined) {
     bias = bias_opt->scalar_type() == dtype ? bias_opt->contiguous() : bias_opt->to(dtype).contiguous();
   }
 
-  const int64_t output_channels_per_group = output_channels / groups;
-  Conv3DParams params;
-  params.conv2d.N = static_cast<int32_t>(input_t.size(0));
-  params.conv2d.C_in = static_cast<int32_t>(input_channels);
-  params.conv2d.C_out = static_cast<int32_t>(output_channels);
-  params.conv2d.H = static_cast<int32_t>(input_height);
-  params.conv2d.W = static_cast<int32_t>(input_width);
-  params.conv2d.outH = static_cast<int32_t>(output_height);
-  params.conv2d.outW = static_cast<int32_t>(output_width);
-  params.conv2d.kH = static_cast<int32_t>(weight_t.size(3));
-  params.conv2d.kW = static_cast<int32_t>(weight_t.size(4));
-  params.conv2d.sH = static_cast<int32_t>(stride[1]);
-  params.conv2d.sW = static_cast<int32_t>(stride[2]);
-  params.conv2d.padH = static_cast<int32_t>(padding[1]);
-  params.conv2d.padW = static_cast<int32_t>(padding[2]);
-  params.conv2d.dH = static_cast<int32_t>(dilation[1]);
-  params.conv2d.dW = static_cast<int32_t>(dilation[2]);
-  params.conv2d.C_in_per_group = static_cast<int32_t>(input_channels_per_group);
-  params.conv2d.C_out_per_group = static_cast<int32_t>(output_channels_per_group);
-  params.conv2d.has_bias = bias_defined;
-  params.D = static_cast<int32_t>(input_depth);
-  params.outD = static_cast<int32_t>(output_depth);
-  params.kD = static_cast<int32_t>(weight_t.size(2));
-  params.sD = static_cast<int32_t>(stride[0]);
-  params.padD = static_cast<int32_t>(padding[0]);
-  params.dD = static_cast<int32_t>(dilation[0]);
-  params.out_ncdhw = out_ncdhw;
+  const auto params =
+      conv3d_params(input_t, output_t, weight_t.sizes().slice(2), padding, stride, dilation, groups, bias_defined);
+  if (conv3d_prefer_direct(input_channels_per_group, groups)) {
+    conv3d_direct(input_t, weight_t, bias, params, output_t);
+    return;
+  }
 
   const auto dtype_name = scalarToMetalTypeString(input_t);
   Conv3dMppSpecialization specialization;
@@ -378,21 +502,27 @@ static void conv3d_metal_forward(const Tensor& input_t,
   specialization.grouped = groups > 1;
 
   const auto& conv2d = params.conv2d;
-  if (use_mpp) {
-    const auto tile = select_conv3d_mpp_tile(params, groups);
-    if (auto pipeline = conv3d_mpp_pipeline(specialization, tile)) {
-      const auto output_channel_tiles =
-          c10::metal::ceil_div(int64_t(conv2d.C_out_per_group), int64_t(tile.output_channels));
-      const auto width_tiles = c10::metal::ceil_div(int64_t(conv2d.outW), int64_t(tile.output_width));
-      const auto height_tiles = c10::metal::ceil_div(int64_t(conv2d.outH), int64_t(tile.output_height));
-      const auto threadgroups = MTLSizeMake(static_cast<NSUInteger>(output_channel_tiles * groups),
-                                            static_cast<NSUInteger>(width_tiles),
-                                            static_cast<NSUInteger>(height_tiles) * conv2d.N * params.outD);
-      const auto threads_per_threadgroup = MTLSizeMake(tile.simdgroups * 32, 1, 1);
-      conv3d_metal_launch(
-          pipeline, "conv3d_mpp", activation, weights, bias, output_t, params, threadgroups, threads_per_threadgroup);
-      return;
-    }
+  const auto mpp_tile = select_conv3d_mpp_tile(params, groups);
+  const auto mpp_pipeline = use_mpp ? conv3d_mpp_pipeline(specialization, mpp_tile) : nil;
+  if (conv3d_rows_supported(params) && (!mpp_pipeline || conv3d_prefer_rows(params))) {
+    conv3d_rows(input_t, weight_t, bias, params, groups, output_t);
+    return;
+  }
+
+  const auto activation = conv3d_to_ndhwc(input_t); // NDHWC
+  const auto weights = conv3d_weights_to_dhwio(weight_t); // DHWIO
+  if (mpp_pipeline) {
+    const auto output_channel_tiles =
+        c10::metal::ceil_div(int64_t(conv2d.C_out_per_group), int64_t(mpp_tile.output_channels));
+    const auto width_tiles = c10::metal::ceil_div(int64_t(conv2d.outW), int64_t(mpp_tile.output_width));
+    const auto height_tiles = c10::metal::ceil_div(int64_t(conv2d.outH), int64_t(mpp_tile.output_height));
+    const auto threadgroups = MTLSizeMake(static_cast<NSUInteger>(output_channel_tiles * groups),
+                                          static_cast<NSUInteger>(width_tiles),
+                                          static_cast<NSUInteger>(height_tiles) * conv2d.N * params.outD);
+    const auto threads_per_threadgroup = MTLSizeMake(mpp_tile.simdgroups * 32, 1, 1);
+    conv3d_metal_launch(
+        mpp_pipeline, "conv3d_mpp", activation, weights, bias, output_t, params, threadgroups, threads_per_threadgroup);
+    return;
   }
 
   const auto tile = select_conv3d_simd_tile(output_height, output_width, use_long_index);
@@ -409,17 +539,137 @@ static void conv3d_metal_forward(const Tensor& input_t,
       pipeline, "conv3d_simd", activation, weights, bias, output_t, params, threadgroups, threads_per_threadgroup);
 }
 
+// conv3d input gradient, which is also the conv_transpose3d forward. Returns
+// false if the Metal kernels do not support it.
+static bool conv3d_metal_backward_input(const Tensor& grad_output,
+                                        const Tensor& weight,
+                                        IntArrayRef padding,
+                                        IntArrayRef stride,
+                                        IntArrayRef dilation,
+                                        int64_t groups,
+                                        const Tensor& grad_input) {
+  using namespace mps;
+  if (grad_output.numel() == 0 || grad_input.numel() == 0) {
+    return false;
+  }
+  const auto kernel_size = weight.sizes().slice(2);
+  const auto params = conv3d_params(grad_output,
+                                    grad_input,
+                                    kernel_size,
+                                    padding,
+                                    stride,
+                                    dilation,
+                                    groups,
+                                    /*has_bias=*/false,
+                                    /*transposed=*/true);
+  const bool direct = conv3d_prefer_direct(params.conv2d.C_in_per_group, groups);
+  if (!direct && !conv3d_rows_supported(params)) {
+    return false;
+  }
+  // [C_out, C_in / groups, ...] -> [C_in, C_out / groups, ...]
+  const auto swapped_weight = weight.unflatten(0, {groups, -1}).transpose(1, 2).flatten(0, 1);
+  if (stride[0] == 1 && stride[1] == 1 && stride[2] == 1) {
+    // Without strides this is a forward conv with the flipped weight.
+    std::array<int64_t, 3> forward_padding;
+    for (const auto i : c10::irange(3)) {
+      forward_padding[i] = dilation[i] * (kernel_size[i] - 1) - padding[i];
+    }
+    conv3d_metal_forward(grad_output,
+                         swapped_weight.flip({2, 3, 4}),
+                         std::nullopt,
+                         forward_padding,
+                         stride,
+                         dilation,
+                         groups,
+                         grad_input);
+  } else if (direct) {
+    conv3d_direct(grad_output, swapped_weight, std::nullopt, params, grad_input);
+  } else {
+    conv3d_rows(grad_output, swapped_weight, std::nullopt, params, groups, grad_input);
+  }
+  return true;
+}
+
+// conv3d weight gradient, undefined if the Metal kernels do not support it.
+static Tensor conv3d_metal_backward_weights(IntArrayRef weight_size,
+                                            const Tensor& grad_output,
+                                            const Tensor& input,
+                                            IntArrayRef padding,
+                                            IntArrayRef stride,
+                                            IntArrayRef dilation,
+                                            int64_t groups) {
+  using namespace mps;
+  auto params = conv3d_params(input, grad_output, weight_size.slice(2), padding, stride, dilation, groups);
+  const auto& conv2d = params.conv2d;
+  const bool direct = conv3d_prefer_direct(std::max(conv2d.C_in_per_group, conv2d.C_out_per_group), groups);
+  if (input.numel() == 0 || grad_output.numel() == 0 || (!direct && !conv3d_rows_supported(params))) {
+    return {};
+  }
+  const auto out_channels = weight_size[0], in_channels = weight_size[1];
+  const auto kernel_depth = weight_size[2], kernel_height = weight_size[3], kernel_width = weight_size[4];
+  const bool merged = groups == 1 && conv2d.dW == 1;
+  const auto dtype = scalarToMetalTypeString(input);
+  std::string kernel_name;
+  int64_t channel_tiles, column_tiles, taps;
+  if (direct) {
+    kernel_name = fmt::format("conv3d_direct_weight_grad_{}", dtype);
+    channel_tiles = out_channels * in_channels;
+    column_tiles =
+        kernel_depth * kernel_height * c10::metal::ceil_div(kernel_width, int64_t(kConv3dDirectOutputsPerThread));
+    taps = 1;
+  } else {
+    const auto columns = in_channels * (merged ? kernel_width : 1);
+    const auto channel_tile = select_conv3d_rows_tile(conv2d.C_out_per_group);
+    const auto column_tile = select_conv3d_rows_tile(columns);
+    kernel_name = fmt::format(
+        "conv3d_rows_weight_grad_{}_{}_{}_k{}", dtype, channel_tile, column_tile, conv2d.outW <= 16 ? "16" : "dyn");
+    channel_tiles = c10::metal::ceil_div(int64_t(conv2d.C_out_per_group), channel_tile) * groups;
+    column_tiles = c10::metal::ceil_div(columns, column_tile);
+    taps = kernel_depth * kernel_height * (merged ? 1 : kernel_width);
+  }
+  // A small gradient has too few tiles to occupy the GPU, so also split the
+  // reduction over the grad_output rows into chunks.
+  constexpr int64_t kTargetThreadgroups = 1024;
+  constexpr int64_t kMinRowsPerChunk = 32;
+  const auto rows = int64_t(conv2d.N) * params.outD * conv2d.outH;
+  const auto max_chunks = c10::metal::ceil_div(kTargetThreadgroups, channel_tiles * column_tiles * taps);
+  const auto rows_per_chunk = std::max(c10::metal::ceil_div(rows, max_chunks), kMinRowsPerChunk);
+  const auto num_chunks = c10::metal::ceil_div(rows, rows_per_chunk);
+  params.rows_per_chunk = static_cast<int32_t>(rows_per_chunk);
+  const auto chunks = at::empty({num_chunks, c10::multiply_integers(weight_size)}, input.options().dtype(kFloat));
+  conv3d_metal_launch(lib.getPipelineStateForFunc(kernel_name),
+                      "conv3d_weight_grad",
+                      direct ? grad_output.contiguous() : conv3d_to_padded_ndhwc(grad_output, 0, conv2d.outW),
+                      direct ? input.contiguous() : conv3d_to_padded_ndhwc(input, params.left_pad, params.row_width),
+                      std::nullopt,
+                      chunks,
+                      params,
+                      MTLSizeMake(channel_tiles, column_tiles, taps * num_chunks),
+                      MTLSizeMake(32, 1, 1));
+  auto grad_weight = num_chunks == 1 ? chunks[0] : chunks.sum(0);
+  if (direct) {
+    grad_weight = grad_weight.view(weight_size);
+  } else if (merged) {
+    grad_weight = grad_weight.view({kernel_depth, kernel_height, out_channels, kernel_width, in_channels})
+                      .permute({2, 4, 0, 1, 3});
+  } else {
+    grad_weight = grad_weight.view({kernel_depth, kernel_height, kernel_width, out_channels, in_channels})
+                      .permute({3, 4, 0, 1, 2});
+  }
+  return grad_weight.to(input.scalar_type()).contiguous();
+}
+
 // A 1x1x1 stride-1 no-pad conv is a per-voxel GEMM over channels; both the
 // direct kernel and im2col (which trivially matches the patch-embed gate here)
 // lose to a plain matmul, so peel it off first.
 // output_padding of a transposed conv makes the two spatial sizes differ.
 static bool conv3d_is_pointwise(const Tensor& input,
                                 const Tensor& output,
-                                const Tensor& weight,
+                                IntArrayRef weight_size,
                                 IntArrayRef stride,
                                 IntArrayRef padding,
                                 int64_t groups) {
-  return groups == 1 && weight.size(2) == 1 && weight.size(3) == 1 && weight.size(4) == 1 && stride[0] == 1 &&
+  return groups == 1 && weight_size[2] == 1 && weight_size[3] == 1 && weight_size[4] == 1 && stride[0] == 1 &&
       stride[1] == 1 && stride[2] == 1 && padding[0] == 0 && padding[1] == 0 && padding[2] == 0 &&
       input.sizes().slice(2) == output.sizes().slice(2);
 }
@@ -462,6 +712,34 @@ static void conv3d_pointwise_matmul(const Tensor& input,
     }
     output.copy_(result.reshape({batch_size, output_channels, input_depth, input_height, input_width}));
   }
+}
+
+// grad_output @ input^T, summed over the batch.
+static Tensor conv3d_pointwise_backward_weights(IntArrayRef weight_size,
+                                                const Tensor& grad_output,
+                                                const Tensor& input) {
+  // A matmul per sample needs no transpose copy, but its products can outgrow the inputs.
+  const int64_t spatial_size = input.size(2) * input.size(3) * input.size(4);
+  const bool per_sample = weight_size[0] * weight_size[1] <= spatial_size * (weight_size[0] + weight_size[1]);
+  const auto to_matrices = [per_sample](const Tensor& t) {
+    return per_sample ? t.flatten(2) : t.transpose(0, 1).flatten(1).unsqueeze(0);
+  };
+  const auto grad_output_matrices = to_matrices(grad_output);
+  const auto input_matrices = to_matrices(input);
+  // MPSGraph can corrupt matmuls with a reduction over 2^15 on Apple7/8, see use_metal_mm.
+  static const bool is_affected_gpu = !is_apple_family_or_newer(AppleGPUFamily::APPLE_9_PLUS);
+  const int64_t reduction_size = input_matrices.size(2);
+  const int64_t chunk_size = is_affected_gpu ? std::min<int64_t>(reduction_size, 1 << 15) : reduction_size;
+  Tensor grad_weight;
+  for (int64_t start = 0; start < reduction_size; start += chunk_size) {
+    const int64_t length = std::min(chunk_size, reduction_size - start);
+    const auto product = grad_output_matrices.narrow(2, start, length)
+                             .contiguous()
+                             .bmm(input_matrices.narrow(2, start, length).contiguous().transpose(1, 2));
+    const auto chunk_grad = product.size(0) == 1 ? product.squeeze(0) : product.sum(0);
+    grad_weight = grad_weight.defined() ? grad_weight.add_(chunk_grad) : chunk_grad;
+  }
+  return grad_weight.view(weight_size);
 }
 
 // conv as unfold(im2col) + matmul; weight OIDHW flattens to output channels x reduction size.
@@ -910,7 +1188,7 @@ static Tensor _mps_convolution_impl(const Tensor& input_t,
   convolution_shape_check(c, input, weight, output, padding, stride, dilation, groups);
 
   if (is3DConv) {
-    if (conv3d_is_pointwise(input_t, output_t, weight_t, stride, padding, groups)) {
+    if (conv3d_is_pointwise(input_t, output_t, weight_t.sizes(), stride, padding, groups)) {
       conv3d_pointwise_matmul(input_t, weight_t, bias_opt, output_t);
     } else if (conv3d_prefer_im2col(input_t, weight_t, stride, padding, dilation, groups, output_t)) {
       conv3d_im2col_matmul(input_t, weight_t, bias_opt, stride, padding, output_t);
@@ -1117,6 +1395,16 @@ static Tensor mps_convolution_backward_input(IntArrayRef input_size,
     return grad_input_t;
   }
 
+  if (is3DConv) {
+    if (conv3d_is_pointwise(grad_output_t, grad_input_t, weight_t.sizes(), stride, padding, groups)) {
+      conv3d_pointwise_matmul(grad_output_t, weight_t.transpose(0, 1), std::nullopt, grad_input_t);
+      return grad_input_t;
+    }
+    if (conv3d_metal_backward_input(grad_output_t, weight_t, padding, stride, dilation, groups, grad_input_t)) {
+      return grad_input_t;
+    }
+  }
+
   // Contig scratch when graph emits NCDHW but grad_input is CL3d -- covers
   // the macOS-14 fallback and the 3D NCDHW fallback on macOS 15+.
   std::optional<Tensor> grad_input_c;
@@ -1307,6 +1595,19 @@ static Tensor mps_convolution_backward_weights(IntArrayRef weight_size,
 
   convolution_shape_check(c, input, grad_weight, grad_output, padding, stride, dilation, groups);
 
+  if (is3DConv) {
+    // MPSGraph matmuls are limited to INT_MAX elements.
+    if (conv3d_is_pointwise(input_t, grad_output_t, weight_size, stride, padding, groups) &&
+        std::in_range<int32_t>(std::max(input_t.numel(), grad_output_t.numel()))) {
+      return conv3d_pointwise_backward_weights(weight_size, grad_output_t, input_t);
+    }
+    const auto grad_weight_t =
+        conv3d_metal_backward_weights(weight_size, grad_output_t, input_t, padding, stride, dilation, groups);
+    if (grad_weight_t.defined()) {
+      return grad_weight_t;
+    }
+  }
+
   // Derive from MPSCachedGraph
   struct CachedGraph : public MPSCachedGraph {
     CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
@@ -1446,6 +1747,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> mps_convolution_backward(const at
                                                                         IntArrayRef dilation,
                                                                         int64_t groups,
                                                                         std::array<bool, 3> output_mask) {
+  // convolution_backward is not an autocast op, but the matmuls it may use are.
+  c10::impl::ExcludeDispatchKeyGuard no_autocast(c10::autocast_dispatch_keyset);
   Tensor grad_input, grad_weight, grad_bias;
   if (input.numel() == 0) {
     if (output_mask[0]) {
@@ -1492,8 +1795,9 @@ Tensor _mps_convolution_transpose(const Tensor& input_t,
                                   IntArrayRef dilation,
                                   int64_t groups) {
   bool is_unsupported_3d_dtype =
-      (input_t.dim() == 5 && (input_t.scalar_type() == kHalf || input_t.scalar_type() == kBFloat16));
-  TORCH_CHECK(!is_unsupported_3d_dtype, "ConvTranspose 3D with BF16 or FP16 types is not supported on MPS");
+      (input_t.dim() == 5 && (input_t.scalar_type() == kHalf || input_t.scalar_type() == kBFloat16)) && !has_mpp();
+  TORCH_CHECK(!is_unsupported_3d_dtype,
+              "ConvTranspose 3D with BF16 or FP16 types is not supported on MPS before macOS 26.2");
 
   auto output_t =
       mps_convolution_transpose_forward(input_t, weight_t, padding, output_padding, stride, dilation, groups);
@@ -1531,6 +1835,7 @@ std::tuple<Tensor, Tensor> mps_convolution_transpose_backward(const Tensor& inpu
                                                               IntArrayRef dilation,
                                                               int64_t groups,
                                                               std::array<bool, 2> output_mask) {
+  c10::impl::ExcludeDispatchKeyGuard no_autocast(c10::autocast_dispatch_keyset);
   Tensor grad_input, grad_weight;
   if (output_mask[0]) {
     grad_input =
